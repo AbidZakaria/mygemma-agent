@@ -1,0 +1,39 @@
+// Write a script, then click Start.
+// 'p' is a panic key here - press it anytime while this runs to stop it dead.
+at p exit
+
+// Paste a screenshot (Ctrl+V) anywhere to drop in an image path, e.g.
+//   click image "icons/pasted_....png"
+
+on error goto failure
+
+tag gemini
+focus app edge and wait 1s
+click image "icons/pasted_20260916_171033.png"
+type "whats next" 
+press "ctrl+v"
+wait 3s
+//copy er to clipboard
+//wait 1s
+//press "ctrl+v"
+//wait 1s
+click enter
+move to 1000 500
+scroll down 20
+wait 7s
+scroll down 20
+wait until image "icons/pasted_20260916_171047.png" visible timeout 60s
+click image "icons/pasted_20260916_171050.png" and wait 1s
+x = clipboard
+run x with start (start) end (end)
+wait 3s
+
+tag failure
+copy error to clipboard
+er = clipboard
+
+press "printscreen"
+goto gemini
+
+
+
