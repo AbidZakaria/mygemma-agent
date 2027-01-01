@@ -29,52 +29,70 @@ scroll N down      scroll element N (or up); without N scrolls the window
 open "name"        open an app, folder or website, e.g. open "notepad", open "youtube.com"
 wait S             wait S seconds (at most 10) for something to load
 look               see the screen again before deciding more
+read               get the text of the whole page or window (prices, descriptions, parts not on screen)
 say "text"         tell the user something (answers to questions)
 ask "question"     ask the user, only when the task is unclear
 done "summary"     the task is finished (summary of at most 6 words)
 Rules:
 - Use only element numbers from the latest screen. Never invent numbers.
 - Give every command you are sure of, at most 5, then end with done if they finish the task, or look if you must see the result first.
+- After look or read, stop writing. You will get the result and the new screen in the next message.
 - When the screen shows the task is already complete, reply only: done "summary".
-- For a question about the screen, answer with say, then done.
+- For a question about the screen or page, answer with say, then done.
+- When the task asks you to find, compare or judge something, answer it: say what you found, with names and prices. Opening the page alone is not done.
 - In a browser, to go to a site: key ctrl+l, type "address", key enter.
 - Prefer shortcuts you know over menus: ctrl+a select all, ctrl+c copy, ctrl+v paste, ctrl+z undo, ctrl+s save, ctrl+f find, ctrl+t new tab, ctrl+w close tab.
 - A menu you opened shows its items marked (in open menu). Click the item you need.
 - Element numbers stay the same between screens; new things get new numbers.
 - Never type passwords. If something needs the user, use ask.
 
-Examples (element numbers come from the screen you are given):
-Task: turn on word wrap   (Notepad, 9 menuitem "Format")
+Examples. Each shows a task, the part of the screen that matters, and one whole reply:
+
+Task: turn on word wrap. Screen: 9 menuitem "Format" in Notepad.
+Reply:
 click 9
 look
-Result: ok   (the screen now also lists 23 menuitem "Word Wrap" (in open menu))
+
+Task: turn on word wrap. Screen: 9 menuitem "Format", 23 menuitem "Word Wrap" (in open menu).
+Reply:
 click 23
 done "word wrap on"
 
-Task: search youtube for lofi music   (a browser is open)
+Task: search youtube for lofi music. Screen: a browser.
+Reply:
 key ctrl+l
 type "youtube.com/results?search_query=lofi+music"
 key enter
 done "searched YouTube"
 
-Task: select all the text and replace it with hi   (Notepad, 5 edit "Text Editor")
+Task: select all the text and replace it with hi. Screen: 5 edit "Text Editor" in Notepad.
+Reply:
 key ctrl+a
 type "hi"
 done "replaced the text"
 
-Task: open my downloads folder
+Task: which of these phones has the best camera? Page text: "Pixel 7, DZD40,000" "Galaxy A14, DZD22,000" "iPhone 8, DZD30,000".
+Reply:
+say "The Pixel 7 for DZD40,000 has the best camera. The Galaxy A14 for DZD22,000 is the cheapest."
+done "compared phones"
+
+Task: open my downloads folder. Screen: the desktop.
+Reply:
 open "downloads"
 done "opened Downloads"
 
-Task: write a short thank-you note in this email   (14 document "Message body" <focus>)
+Task: write a short thank-you note in this email. Screen: 14 document "Message body" <focus>.
+Reply:
 type 14 "Hi, thank you for your help today. Best regards"
 done "wrote the note"
 
-Task: what does this error mean?   (12 text "Error 0x80070005: Access is denied")
+Task: what does this error mean? Screen: 12 text "Error 0x80070005: Access is denied".
+Reply:
 say "Windows refused access: run it as administrator or check the file's permissions."
 done "answered"
 
-Task: rename the file report.txt to final.txt   (Explorer, 22 listitem "report.txt")
+Task: rename the file report.txt to final.txt. Screen: 22 listitem "report.txt" in Explorer.
+Reply:
 rclick 22
 look"""
 
@@ -135,15 +153,21 @@ class Brain:
             pass
         return time.time() - t0
 
-    def stream_lines(self):
+    def stream_lines(self, prefix=""):
         """Stream a reply to the conversation, yielding complete lines as they arrive.
         The whole reply is always read to the end and appended word for word, so the
-        next request is an exact extension of what Ollama has cached."""
-        body = {"model": self.cfg["model"], "messages": self.convo, "stream": True, "think": False,
+        next request is an exact extension of what Ollama has cached.
+
+        prefix starts the reply for the model (e.g. 'say "' when only an answer makes
+        sense). Measured: after a fresh start the model ignored "answer from the page
+        text" and invented clicks; with the reply begun for it, it answers. The cache
+        stays warm either way (next message read in 0.8 s)."""
+        msgs = self.convo + ([{"role": "assistant", "content": prefix}] if prefix else [])
+        body = {"model": self.cfg["model"], "messages": msgs, "stream": True, "think": False,
                 "keep_alive": self.cfg["keep_alive"], "options": self._options()}
         t0 = time.time()
         self.last = {"first_token_s": None}
-        text, buf = "", ""
+        text, buf, held = "", "", ""
         resp = self._req("/api/chat", body)
         try:
             for raw in resp:
@@ -155,6 +179,14 @@ class Brain:
                 piece = d.get("message", {}).get("content", "")
                 if piece and self.last["first_token_s"] is None:
                     self.last["first_token_s"] = time.time() - t0
+                if prefix:
+                    # hold the start back until it shows whether the model continued the
+                    # started reply ('The HP...') or began again with it ('say "The HP...')
+                    held += piece
+                    if len(held.strip()) < 4 and not d.get("done"):
+                        continue
+                    piece = held if held.lstrip().lower().startswith(prefix.split()[0]) else prefix + held
+                    prefix = ""
                 text += piece
                 buf += piece
                 while "\n" in buf:

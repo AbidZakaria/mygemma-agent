@@ -1,4 +1,4 @@
-# Updraft: a local, Skydive-style desktop agent
+﻿# Updraft: a local, Skydive-style desktop agent
 
 Updraft is a floating assistant bar for Windows. You call it up with a hotkey,
 type or say what you want ("reply to the last message saying I'm on my way",
@@ -56,20 +56,20 @@ first action starting as soon as the first line streams in.
 ## 2. The pieces
 
 ```
- hotkey / voice            ┌────────────────────────────── Updraft process (Python 3.12) ─┐
- ───────────────► Overlay ─┤                                                              │
-   Ctrl+Alt+Space  (tkinter│  Session ── Router ──(match)──────────────► Hands            │
-   hold F8 to talk  bar)   │     │          │ no match                    ▲   │            │
-                           │     │          ▼                             │   ▼            │
-                           │     │       Brain (MyGemma, streamed) ─cmds──┘  Safety gate   │
-                           │     │          ▲                                 │ countdown  │
-                           │     ▼          │ pruned screen                   ▼            │
-                           │   Eyes ── UIA tree ▸ OCR ▸ vision caption     action log      │
-                           │     ▲                                                         │
-                           │   Voice ── mic ▸ faster-whisper (CPU)                         │
-                           └──────────────────────────────────────────────────────────────┘
-                                          │ HTTP 127.0.0.1:11434
-                                        Ollama ── MyGemma (kept warm) · qwen3.5:0.8b (on demand)
+ hotkey / voice            â”Œâ”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ Updraft process (Python 3.12) â”€â”
+ â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â–º Overlay â”€â”¤                                                              â”‚
+   Ctrl+Alt+Space  (tkinterâ”‚  Session â”€â”€ Router â”€â”€(match)â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â–º Hands            â”‚
+   hold F8 to talk  bar)   â”‚     â”‚          â”‚ no match                    â–²   â”‚            â”‚
+                           â”‚     â”‚          â–¼                             â”‚   â–¼            â”‚
+                           â”‚     â”‚       Brain (MyGemma, streamed) â”€cmdsâ”€â”€â”˜  Safety gate   â”‚
+                           â”‚     â”‚          â–²                                 â”‚ countdown  â”‚
+                           â”‚     â–¼          â”‚ pruned screen                   â–¼            â”‚
+                           â”‚   Eyes â”€â”€ UIA tree â–¸ OCR â–¸ vision caption     action log      â”‚
+                           â”‚     â–²                                                         â”‚
+                           â”‚   Voice â”€â”€ mic â–¸ faster-whisper (CPU)                         â”‚
+                           â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+                                          â”‚ HTTP 127.0.0.1:11434
+                                        Ollama â”€â”€ MyGemma (kept warm) Â· qwen3.5:0.8b (on demand)
 ```
 
 All of it runs in one process. The overlay runs on the Tk main thread, and the
@@ -254,11 +254,50 @@ command ~0.5 s later.
 Voice (`updraft/tests/test_voice.py`): 4.6 s of speech becomes text in
 0.7 to 1.0 s on the CPU, 100% of words right. Whisper loads in 1.3 s.
 
-## 9. Where to go next
+## 9. Web tasks (added after the first real use)
+
+The first real request, "open my fb account in brave and look for a laptop
+under 50000dzd with good battery life", looked like a freeze. The model opened
+Marketplace and wrote `done` in the same reply, before it had seen the page.
+Letting it find its way there instead took 8 steps and 65 s, clicking filters
+it didn't need, and it recommended DZD0 placeholder listings. What fixed it:
+
+* **Open first, then let the model finish.** The router now handles "X and Y"
+  (and shopping requests) by doing X with no model call: it opens the search URL,
+  with `maxPrice` kept in its original case. The model then gets only Y, with
+  the page already on screen.
+* **Read the page, not just the buttons.** `eyes.read_text` collects the page's
+  text (offscreen parts included) through UI Automation in ~40 ms, and the new
+  `read` command asks for it. In a browser, the numbered list also drops the
+  browser's own buttons (Wallet, Leo, VPN...), which took 19 of the 45 slots,
+  and link URLs (~25 tokens each).
+* **Answer-only mode.** When Y is a question ("tell me", "which", "find"), the
+  model sees only the page text, and its reply is started for it with `say "`.
+  Without that, the model clicked into listings and share menus (6 wasted steps).
+* **Wait for what matters.** On Marketplace the sidebar is complete a second
+  before the listings arrive, so the route says what "loaded" means: prices on
+  the page. Placeholder prices and over-budget listings are removed before the
+  model sees them.
+* **No `done` on a screen it hasn't seen** for tasks that need more than opening.
+  Commands skipped after a stop are reported as "not run", because the model's
+  stored reply still shows them.
+
+| Task | Before | Now |
+|---|---|---|
+| the Marketplace request above | 65 s, 8 steps, DZD0 listings | 10 s, 1 step, in-budget listings (4/4 runs) |
+| search google for weather in a city and tell me the temperature | opened only | 9 s, correct |
+| go to en.wikipedia.org/wiki/Algeria and tell me the population | - | 11â€“15 s, correct (47.6 million) |
+| summarize this page in one sentence | - | 15 s |
+| search youtube for lofi hip hop and play the first video | opened only | 16â€“17 s, plays |
+
+With these, the live suite has 14 cases; the last three full runs passed
+14/14, 13/14 and 14/14.
+
+## 10. Where to go next
 
 * Split a large window into regions and send only the part near the focus
   or the task words, to cut the 5.7 s reads on big Explorer and browser pages.
 * Learned shortcuts: remember command sequences that worked ("turn on word
-  wrap" → its two clicks) and replay them through the router with no model.
+  wrap" â†’ its two clicks) and replay them through the router with no model.
 * A second, faster model for the common one-step tasks once a small model
   follows the command format reliably (qwen3.5:0.8b and phi4-mini don't yet).

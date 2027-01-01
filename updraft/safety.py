@@ -22,7 +22,10 @@ def is_terminal(screen, class_name=""):
             or re.search(r"powershell|command prompt|\bcmd\b|terminal", screen.title or "", re.I) is not None)
 
 
-def check(cmd, el, screen, class_name=""):
+SEARCHY = re.compile(r"search|address|find|filter|url|location|price|range|minimum|maximum|zip|city|go to", re.I)
+
+
+def check(cmd, el, screen, class_name="", focus=None):
     """-> ("ok" | "confirm" | "block", reason shown to the user)"""
     where = screen.title or screen.app
     if cmd.op == "type":
@@ -46,6 +49,8 @@ def check(cmd, el, screen, class_name=""):
         if combo in ("delete", "del") and screen.app == "explorer":
             return "confirm", "delete the selected files"
         if combo in ("enter", "return", "ctrl+enter", "shift+enter") and combo != "shift+enter":
+            if focus and focus[0] in ("edit", "combobox") and SEARCHY.search(focus[1] or ""):
+                return "ok", ""  # Enter in a search or address box only searches
             if CHAT.search(where) or CHAT.search(screen.app or ""):
                 return "confirm", "press Enter in %s (this can send a message)" % where[:40]
             if is_terminal(screen, class_name):

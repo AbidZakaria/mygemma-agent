@@ -5,11 +5,12 @@ dashes, backticks, a trailing (comment), missing quotes, 'key: ctrl+s'.
 """
 import re
 
-OPS = {"click", "dclick", "rclick", "type", "key", "scroll", "open", "wait", "look", "done", "say", "ask"}
+OPS = {"click", "dclick", "rclick", "type", "key", "scroll", "open", "wait", "look", "read", "done", "say", "ask"}
 ALIASES = {"doubleclick": "dclick", "double_click": "dclick", "double-click": "dclick",
            "rightclick": "rclick", "right_click": "rclick", "press": "key", "hotkey": "key",
            "write": "type", "launch": "open", "start": "open", "goto": "open", "finish": "done",
-           "answer": "say", "tell": "say", "reply": "say", "sleep": "wait", "observe": "look"}
+           "answer": "say", "tell": "say", "reply": "say", "sleep": "wait", "observe": "look",
+           "readpage": "read", "read_page": "read", "read_text": "read"}
 NEEDS_ID = {"click", "dclick", "rclick"}
 
 
@@ -93,9 +94,11 @@ def parse_line(line):
         if not rest:
             raise ParseError("open needs an app or address: %r" % raw)
         return Command(op, None, _unquote(rest), raw)
+    if op in ("say", "ask") and not rest.strip(' "'):
+        return None  # a bare "Reply:" or "Answer:" label, not a command
     if op in ("done", "say", "ask"):
         return Command(op, None, _unquote(rest) if rest else "", raw)
-    return Command(op, None, None, raw)  # look
+    return Command(op, None, None, raw)  # look, read
 
 
 def parse(text):

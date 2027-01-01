@@ -1,4 +1,4 @@
-"""Session: the observe -> think -> act -> check loop for one task."""
+﻿"""Session: the observe -> think -> act -> check loop for one task."""
 import json
 import os
 import re
@@ -15,6 +15,21 @@ QUESTION = re.compile(r"^(what|what's|whats|why|how|who|where|which|when|is|are|
                       r"summari[sz]e|translate|describe|tell me)\b|\?\s*$", re.I)
 PICTURE = re.compile(r"\b(image|picture|photo|pic|video|color|colour|look like|looks like|see|chart|graph|drawing|meme)\b", re.I)
 NEEDS_ID = {"click", "dclick", "rclick"}
+# tasks that are about what a page says, not only where to click
+CONTENT = re.compile(r"\b(look for|looking for|find|which|best|cheapest|cheaper|compare|under|below|less than|"
+                     r"price|prices|review|reviews|summari[sz]e|read|list|good|tell me|how much|what)\b", re.I)
+STATUS = re.compile(r"^(are you (done|finished|there|working|stuck)|did you (finish|do it)|what are you doing|"
+                    r"status|what happened|are you ok)\b", re.I)
+
+
+def _live_focus():
+    """(kind, name) of the element that has keyboard focus right now."""
+    try:
+        import uiautomation as auto
+        c = auto.GetFocusedControl()
+        return (c.ControlTypeName.replace("Control", "").lower(), c.Name or "")
+    except Exception:
+        return None
 
 
 class ConsoleUI:
@@ -54,6 +69,7 @@ class Session:
         self.busy = threading.Lock()
         self.idmap, self.next_id = {}, 0
         self.changed = False
+        self.last_summary = ""
 
     def log(self, event, **kw):
         kw.update(event=event, t=round(time.time(), 3))
@@ -73,6 +89,11 @@ class Session:
         t0 = time.time()
         out = {"task": task, "ok": False, "summary": "", "steps": [], "route": None}
         try:
+            if STATUS.match(task.strip()):
+                msg = self.last_summary or "I haven't done anything yet."
+                self.ui.say("Last task: " + msg)
+                out.update(ok=True, summary="last task: " + msg, route="status")
+                return out
             if target:
                 winapi.focus(target)
             r = route(task, self.apps, self.pid)
@@ -80,6 +101,10 @@ class Session:
                 out["route"] = r.label
                 self._run_route(r)
                 out.update(ok=True, summary=r.label)
+                if r.then:  # the route did the opening; the model does the rest
+                    out["ok"] = False
+                    self._loop(r.then, out, fresh_page=True, text_filter=r.text_filter, answer_only=r.answer_only,
+                               ready=r.ready)
             else:
                 self._loop(task, out)
         except Stopped:
@@ -95,6 +120,8 @@ class Session:
         finally:
             out["seconds"] = round(time.time() - t0, 2)
             self.log("task_end", **{k: v for k, v in out.items() if k != "steps"})
+            if out.get("route") != "status":
+                self.last_summary = "%s -> %s" % (task, out["summary"] or "gave up")
             self.ui.finished(out["summary"] or ("done" if out["ok"] else "gave up"), out["seconds"])
             self.busy.release()
         return out
@@ -129,16 +156,26 @@ class Session:
         self.ui.step(r.label)
 
     # ------------------------------------------------------------------ model loop
-    def _loop(self, task, out):
+    def _loop(self, task, out, fresh_page=False, text_filter=None, answer_only=False, ready=None):
         cfg = self.cfg
         brain = self.brain
         fails = empty = 0
+        nudged = False  # answer-only: the model tried to click instead of answering
         done_so_far = []  # plain record, used only if the conversation has to be reset
         last_result = None
+        page_text = None
         question = bool(QUESTION.search(task.strip()))
+        content = question or bool(CONTENT.search(task))
         for step in range(cfg["max_steps"]):
             self.hands.check()
             st = {"step": step}
+            if step == 0 and fresh_page and eyes._short_app(eyes.target_window(self.pid) or 0) in eyes.BROWSERS:
+                # a page the route just opened is still loading ("Untitled - Brave"):
+                # wait for its text first, so the element list is of the real page too
+                self.ui.status("waiting for the page...")
+                page_text = self._page_text(task, wait=8.0 if ready else 6.0, ready=ready)
+                if not answer_only and not content:
+                    page_text = None  # waited for the load; "play the first video" needs clicks, not text
             screen = eyes.observe(task, own_pid=self.pid, max_elements=cfg["max_elements"])
             self._stable_ids(screen)
             st.update(observe_ms=round(screen.ms), elements=len(screen.elements), source=screen.source)
@@ -150,28 +187,57 @@ class Session:
                 except Exception as e:
                     self.log("caption_failed", error=repr(e))
                 st["caption_s"] = round(time.time() - tc, 2)
-            view = screen.text()
+            in_browser = screen.app in eyes.BROWSERS
+            if step == 0 and content and in_browser and page_text is None:
+                page_text = self._page_text(task)
+            gave_text = bool(page_text)
+            if page_text and text_filter:
+                page_text = text_filter(page_text)
+            extra = ""
+            if page_text:
+                extra = "\n\nPage text (also parts you can't see yet):\n" + page_text
+                st["page_text"] = len(page_text)
+                page_text = None
+
+            def view():
+                if answer_only:
+                    # only the page text: the numbered list would invite clicks, and its link
+                    # names carry the placeholder prices the text filter removed
+                    return 'Window: "%s" (%s)%s' % (screen.title, screen.app, extra)
+                return screen.text() + extra
+
             if step == 0:
-                msg = "New task: %s\n\nScreen:\n%s" % (task, view)
+                msg = "New task: %s\n\nScreen:\n%s" % (task, view())
             else:
-                msg = "Result: %s\n\nScreen:\n%s" % (last_result, view)
+                msg = "Result: %s\n\nScreen:\n%s" % (last_result, view())
             if brain.needs_reset(len(msg)):
+                # Measured: a reset re-reads ~1,600 tokens (~9 s), while a long context only
+                # slows each step by ~1 s (4.3 s at 4,600 tokens vs 3.5 s at 1,600), so the
+                # conversation is kept until it nearly overflows
                 brain.reset()
                 self.idmap, self.next_id = {}, 0
                 self._stable_ids(screen)
-                view = screen.text()
                 recap = ("\nAlready done for this task: " + "; ".join(done_so_far[-8:])) if done_so_far else ""
-                msg = "New task: %s%s\n\nScreen:\n%s" % (task, recap, view)
+                msg = "New task: %s%s\n\nScreen:\n%s" % (task, recap, view())
                 st["reset"] = True
             brain.add_user(msg)
+            st["msg_tail"] = msg[-1200:]
             self.ui.status("thinking...")
             results, finish, acted = [], None, 0
             said, moved, halt, looked, moved_by_open = None, False, False, False, False
+            opened = wants_read = False
             cls = winapi.class_name(screen.hwnd) if screen.hwnd else ""
             # every line is read (so the stored reply matches what the model wrote),
             # but after a stop condition the rest is not carried out
-            for line in brain.stream_lines():
+            skipped = []
+            for line in brain.stream_lines(prefix='say "' if answer_only and (step == 0 or nudged) else ""):
                 if halt:
+                    try:
+                        c = parse_line(line)
+                    except ParseError:
+                        c = None
+                    if c is not None and c.op not in ("look", "read") and len(skipped) < 3:
+                        skipped.append(c.show())
                     continue
                 try:
                     cmd = parse_line(line)
@@ -183,11 +249,27 @@ class Session:
                     continue
                 if cmd.op == "look":
                     halt = looked = True
+                elif cmd.op == "read":
+                    if not gave_text:  # it already has this screen's text: nothing to wait for
+                        halt = looked = wants_read = True
+                elif cmd.op == "say" and re.match(r"^(look|read|wait|click \d+|scroll)\b", cmd.text or "", re.I):
+                    halt = looked = True  # a command inside the started say "...": it wants to look first
                 elif cmd.op == "say":
                     said = cmd.text
                     self.ui.say(cmd.text)
+                elif cmd.op == "done" and (opened or moved) and content:
+                    # it opened a page or app it hasn't seen yet, and the task needs more
+                    # than opening it ("open marketplace and find a laptop..."): look first
+                    results.append("not done yet: check the new screen, then finish the task")
+                    halt = looked = True
                 elif cmd.op in ("done", "ask"):
                     finish, halt = cmd, True
+                elif answer_only and cmd.op in ("click", "dclick", "rclick", "type", "key", "open"):
+                    # the route already opened the right page: clicking around (into single
+                    # listings, share menus) only loses it. Measured: 6 wasted steps, 98 s.
+                    results.append("not allowed: %s. The answer is in the page text: reply with say, then done"
+                                   % cmd.show())
+                    halt = looked = nudged = True
                 elif moved and (cmd.id is not None or not moved_by_open):
                     # a dialog or window the model hasn't seen yet: never act on it blind
                     # (Enter on "Save changes?" would press Save). After `open`, typing into
@@ -202,6 +284,8 @@ class Session:
                         continue
                     acted += 1
                     done_so_far.append(cmd.show())
+                    if cmd.op == "open":
+                        opened = True
                     if self.changed:
                         # a menu or dialog just opened: the model hasn't seen its items,
                         # so anything else in this reply would be a guess
@@ -216,6 +300,10 @@ class Session:
                         screen = eyes.Screen(fg, winapi.title(fg), "", [], [], "moved", 0)
                         cls = winapi.class_name(fg)
                         moved, moved_by_open = True, cmd.op == "open"
+            if skipped:
+                # the model's own reply (kept word for word) still shows these lines, so say
+                # plainly they never happened, or it will think it already answered
+                results.append("not run: " + "; ".join(skipped))
             b = brain.last
             st.update(reply=b.get("reply", ""), results=results, prompt_tokens=b.get("prompt_tokens"),
                       prompt_s=round(b.get("prompt_s") or 0, 2), gen_tokens=b.get("gen_tokens"),
@@ -249,7 +337,28 @@ class Session:
                 out["summary"] = "stuck after 3 failed steps"
                 return
             last_result = "; ".join(results) or "ok"
+            if wants_read or (opened and content):
+                page_text = self._page_text(task, wait=3.0 if opened else 0.0)
         out["summary"] = "stopped after %d steps" % cfg["max_steps"]
+
+    def _page_text(self, task, wait=0.0, ready=None):
+        """Text of the front page. A page that just opened (Facebook, shops) fills in
+        for a few seconds: wait until its text stops growing, at most `wait` s."""
+        end = time.time() + wait
+        text, prev = "", -1
+        while True:
+            self.hands.check()
+            fg = eyes.target_window(self.pid)
+            text = eyes.read_text(fg, task) if fg else ""
+            loading = fg and winapi.title(fg).lower().startswith(("untitled", "new tab", "loading"))
+            # Measured on Marketplace: the sidebar's text is complete (and stable) a second
+            # before the listings arrive, so a page can say what "loaded" means (ready)
+            if time.time() >= end or (len(text) > 300 and len(text) == prev and not loading
+                                      and (ready is None or ready(text))):
+                break
+            prev = len(text)
+            time.sleep(0.5)
+        return text or "(no text found)"
 
     def _stable_ids(self, screen):
         """Give each element the same number it had on earlier screens of this
@@ -278,7 +387,10 @@ class Session:
             el = screen.get(cmd.id)
             if el is None:
                 return "failed: there is no element %d" % cmd.id
-        level, reason = safety.check(cmd, el, screen, cls)
+        focus = None
+        if cmd.op == "key" and (cmd.text or "").lower() in ("enter", "return", "ctrl+enter"):
+            focus = _live_focus()
+        level, reason = safety.check(cmd, el, screen, cls, focus)
         if level == "block":
             self.ui.step("refused: " + reason)
             return "refused: " + reason

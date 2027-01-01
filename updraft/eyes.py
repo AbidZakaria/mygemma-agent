@@ -52,6 +52,17 @@ def clean(s):
     return _MARKS.sub("", s or "").replace("\r", " ").replace("\n", " ").strip()
 
 
+def _redundant(detail, name):
+    """'Dell latitude in Westtown' adds nothing to 'Dell latitude, DZD0, Westtown'."""
+    d = set(re.findall(r"\w+", detail.lower())) - {"in", "at", "the", "a", "of"}
+    return bool(d) and d <= set(re.findall(r"\w+", name.lower()))
+
+
+BROWSERS = {"brave", "chrome", "msedge", "firefox", "opera", "vivaldi", "arc", "thorium", "chromium"}
+BROWSER_KEEP = re.compile(r"^(back|forward|reload|refresh|stop|address and search bar|address|search or enter address|"
+                          r"search with .*|new tab)$", re.I)
+
+
 class Element:
     __slots__ = ("id", "kind", "name", "value", "detail", "rect", "focused", "enabled", "password",
                  "toggled", "selected", "patterns", "editable", "raw", "source", "order")
@@ -70,10 +81,11 @@ class Element:
         if len(name) > 80:
             name = name[:77] + "..."
         s = '%d %s "%s"' % (self.id, self.kind, name)
-        if self.value and self.value != self.name:
+        # a link's or page's value is its URL: ~25 tokens the model never needs
+        if self.value and self.value != self.name and self.kind not in ("link", "document"):
             v = self.value
             s += ' = "%s"' % (v[:60] + ("..." if len(v) > 60 else ""))
-        if self.detail:
+        if self.detail and not _redundant(self.detail, name):
             s += " (%s)" % self.detail
         if self.toggled is not None:
             s += " [x]" if self.toggled else " [ ]"
@@ -170,7 +182,23 @@ def _make(el, kind, rect):
                    patterns=patterns, editable=editable, raw=el, source="uia")
 
 
-def read_uia(hwnd, task="", max_elements=45):
+def _inside(outer, inner, slack=4):
+    return (inner[0] >= outer[0] - slack and inner[1] >= outer[1] - slack
+            and inner[2] <= outer[2] + slack and inner[3] <= outer[3] + slack)
+
+
+def _page_only(items, doc_rects):
+    """In a browser, keep the web page plus the few controls a task needs (back, reload,
+    the address bar, tabs). Measured on Facebook: Brave's own buttons (Wallet, Leo,
+    VPN, Rewards...) took 19 of the 45 slots and left room for only 4 listings."""
+    if not doc_rects:
+        return items
+    page = max(doc_rects, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+    return [e for e in items if e.kind in ("tab", "document") or _inside(page, e.rect)
+            or BROWSER_KEEP.match(e.name or "")]
+
+
+def read_uia(hwnd, task="", max_elements=45, browser=False):
     """Numbered, folded, pruned elements of one top-level window."""
     uia, cr = _client()
     try:
@@ -178,7 +206,7 @@ def read_uia(hwnd, task="", max_elements=45):
     except Exception:
         return []
     wl, wt_, wr, wb = winapi.rect(hwnd)
-    out = []
+    out, doc_rects = [], []
 
     def texts_under(el, depth=0):
         """Names and values of plain children, used to describe a row."""
@@ -213,6 +241,8 @@ def read_uia(hwnd, task="", max_elements=45):
                     if kind in CONTAINERS:
                         walk(c, depth + 1)  # a scrolled container can still hold visible children
                     continue
+                if kind == "document" and rect[2] - rect[0] > 200:
+                    doc_rects.append(rect)
                 e = _make(c, kind, rect)
                 if kind in ROWS:
                     # fold plain text children into the row, keep interactive children separate
@@ -264,6 +294,9 @@ def read_uia(hwnd, task="", max_elements=45):
         if key not in seen:
             seen.add(key)
             items.append(e)
+
+    if browser:
+        items = _page_only(items, doc_rects)
 
     words = _words(task)
 
@@ -374,7 +407,8 @@ def observe(task="", hwnd=None, own_pid=None, max_elements=45, ocr_below=5):
     pops = []
     for p in winapi.popups(winapi.pid_of(hwnd), main=hwnd):
         pops += read_uia(p, task, max_elements // 2)
-    els = read_uia(hwnd, task, max_elements - min(len(pops), max_elements // 2))
+    app = _short_app(hwnd)
+    els = read_uia(hwnd, task, max_elements - min(len(pops), max_elements // 2), browser=app in BROWSERS)
     source = "uia"
     if pops:
         for e in pops:
@@ -388,8 +422,63 @@ def observe(task="", hwnd=None, own_pid=None, max_elements=45, ocr_below=5):
         ocr = read_ocr(hwnd, max_elements)
         if len(ocr) > len(els):
             els, source = ocr, "ocr"
-    return Screen(hwnd, winapi.title(hwnd), _short_app(hwnd), els, others, source,
+    return Screen(hwnd, winapi.title(hwnd), app, els, others, source,
                   (time.perf_counter() - t0) * 1000)
+
+
+def read_text(hwnd, task="", limit=1400):
+    """The text of the page or window, offscreen parts included: headings, paragraphs,
+    link titles, prices. For a browser, only the web page. Lines that share words with
+    the task come first when it doesn't all fit."""
+    uia, cr = _client()
+    try:
+        root = uia.ElementFromHandle(hwnd).BuildUpdatedCache(cr)
+    except Exception:
+        return ""
+    browser = _short_app(hwnd) in BROWSERS
+    lines, seen = [], set()
+
+    def walk(el, in_page, depth):
+        if depth > 60:
+            return
+        for c in _children(el):
+            kind = TYPES.get(c.CachedControlType, "custom")
+            if kind in DROP:
+                continue
+            page = in_page or kind == "document"
+            if browser and not page and kind != "document":
+                walk(c, False, depth + 1)
+                continue
+            name = clean(c.CachedName)
+            if kind == "document":
+                name = ""  # the page title is already known
+            v = _prop(c, P_VALUE)
+            v = clean(v) if isinstance(v, str) and kind not in ("link", "document") else ""
+            for piece in (name, v):
+                if lines and piece and _redundant(piece, lines[-1]):
+                    continue  # "Dell latitude in Westtown" right after "Dell latitude, DZD0, Westtown"
+                if piece and len(piece) > 1 and piece not in seen and piece != "\ufffc":
+                    seen.add(piece)
+                    lines.append(piece)
+            walk(c, page, depth + 1)
+
+    walk(root, False, 0)
+    text = "\n".join(lines)
+    if len(text) <= limit:
+        return text
+    words = _words(task)
+    hits = [i for i, l in enumerate(lines) if any(w in l.lower() for w in words)]
+    keep = set()
+    for i in hits:
+        keep.update(range(max(0, i - 1), min(len(lines), i + 3)))
+    picked = [lines[i] for i in sorted(keep)] if keep else []
+    out, n = [], 0
+    for l in picked + [l for i, l in enumerate(lines) if i not in keep]:
+        if n + len(l) + 1 > limit:
+            break
+        out.append(l)
+        n += len(l) + 1
+    return "\n".join(out) + "\n(more text not shown)"
 
 
 def screenshot_b64(hwnd=None, max_side=1024):

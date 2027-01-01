@@ -47,8 +47,32 @@ class BarUI:
         return bool(box["ok"])
 
 
+def replace_old_instance(log_dir):
+    """Only one bar at a time: two would both grab Ctrl+Alt+Space and F8. A new start
+    (run.bat again, after an update) closes the bar that is already running."""
+    import subprocess
+    me = os.getpid()
+    parent = os.getppid()  # the py/pyw launcher that started this bar: killing it would kill us
+    script = ("Get-CimInstance Win32_Process -Filter \"CommandLine like '%-m updraft%'\" | "
+              "ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.CommandLine }")
+    try:
+        lines = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True,
+                               timeout=15, creationflags=0x08000000).stdout.splitlines()
+    except Exception:
+        lines = []
+    for line in lines:
+        pid, _, cmd = line.partition("|")
+        if not pid.strip().isdigit() or int(pid) in (me, parent):
+            continue
+        if "powershell" in cmd.lower() or "--task" in cmd or "--screen" in cmd:
+            continue  # a test run or this very query, not a bar
+        subprocess.run(["taskkill", "/PID", pid.strip(), "/T", "/F"], capture_output=True, creationflags=0x08000000)
+    os.makedirs(log_dir, exist_ok=True)
+
+
 class App:
     def __init__(self, cfg):
+        replace_old_instance(cfg["log_dir"])
         self.cfg = cfg
         self.q = queue.Queue()
         self.tasks = queue.Queue()

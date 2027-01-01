@@ -92,6 +92,28 @@ class Router(unittest.TestCase):
                      "type good night into notepad", "type hello in discord", "write thanks in the chat"):
             self.assertIsNone(self.r(text), text)
 
+    def test_open_then_model(self):
+        r = self.r("open my fb account in brave and look for a laptop under 50000dzd with good battery life")
+        self.assertEqual(r.steps, [("url", "https://www.facebook.com/marketplace/search/?query=laptop&maxPrice=50000")])
+        self.assertTrue(r.then and r.answer_only)
+        self.assertIn("laptop under 50000dzd with good battery life", r.then)
+        self.assertNotIn("open my fb", r.then)
+        r = self.r("search google for weather in london and tell me the temperature")
+        self.assertEqual(r.steps[0], ("url", "https://www.google.com/search?q=weather+in+london"))
+        self.assertTrue(r.answer_only)
+        r = self.r("search youtube for lofi hip hop and play the first video")
+        self.assertTrue(r.then and not r.answer_only)  # playing needs clicks
+        self.assertIsNone(self.r("search youtube for tom and jerry").then)  # "and" inside the query
+        self.assertEqual(self.r("search marketplace for iphone 13 under 80k").steps[0][1][-15:], "&maxPrice=80000")
+        self.assertEqual(self.r("go to site.com/a?maxPrice=5").steps, [("open", "site.com/a?maxPrice=5")])
+        self.assertEqual(self.r("type hello and press enter").steps, [("type", "hello"), ("key", "enter")])
+
+    def test_listing_filter(self):
+        from updraft.router import listings_only
+        text = ("Home Goods\nDell latitude, DZD0, Westtown\nhp ProBook i3-10th 8/256, DZD1, Westtown\nHP laptop, DZD18,000, Southtown\n"
+                "Dell i7, DZD0, reduced from DZD57,000\nLaptop dell vostro, DZD123, Northtown\nAcer Swift, DZD65,000")
+        self.assertEqual(listings_only(text, 50000), "HP laptop, DZD18,000, Southtown")
+
 
 class Safety(unittest.TestCase):
     def test_sends_and_deletes_wait(self):

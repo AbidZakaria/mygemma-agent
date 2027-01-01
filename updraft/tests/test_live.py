@@ -2,10 +2,13 @@
 
     py -3.12 updraft\\tests\\test_live.py
 
-It opens Notepad, Explorer and a YouTube search in the default browser, checks
-each result through UI Automation, prints a timing table, appends it to
-updraft/bench_results.jsonl, and closes only the windows it opened.
-Don't touch the mouse or keyboard while it runs (about 2 minutes).
+It opens Notepad, Explorer, and Google, Wikipedia, YouTube and Facebook
+Marketplace pages in the default browser, checks each result through UI
+Automation or the spoken answer, prints a timing table, appends it to
+updraft/bench_results.jsonl, and closes only the windows and tabs it opened.
+The Marketplace case needs Facebook signed in in the browser.
+Don't touch the mouse or keyboard while it runs (about 4 minutes).
+Only the web cases:  py -3.12 updraft\tests\test_live.py web
 """
 import json
 import os
@@ -19,6 +22,7 @@ sys.path.insert(0, ROOT)
 import uiautomation as auto  # noqa: E402
 
 from updraft import config, eyes, winapi  # noqa: E402
+from updraft.router import MONEY, _amount  # noqa: E402
 from updraft.session import ConsoleUI, Session  # noqa: E402
 
 
@@ -58,7 +62,32 @@ def wait_for(pred, secs=8.0):
     return pred()
 
 
-def main():
+def address():
+    """The front browser tab's address."""
+    h = winapi.top_level(winapi.foreground())
+    for e in eyes.read_uia(h, "", 60, browser=True):
+        if e.kind == "edit" and "address" in (e.name or "").lower():
+            return e.value or ""
+    return ""
+
+
+def close_tab(browser_windows):
+    """Close the front tab if this test opened it (it opened in an existing window)."""
+    h = winapi.top_level(winapi.foreground())
+    if h in browser_windows or eyes._short_app(h) in eyes.BROWSERS:
+        winapi.focus(h)
+        time.sleep(0.2)
+        winapi.press("ctrl+w")
+        time.sleep(0.5)
+
+
+def prices_ok(said, top):
+    """Every price the answer names is a real one inside the budget."""
+    found = [_amount(a) for a in MONEY.findall(said)]
+    return bool(found) and all(top / 100 < p <= top for p in found)
+
+
+def main(only_web=False):
     cfg = config.load()
     ui = RecordingUI()
     rows = []
@@ -85,6 +114,9 @@ def main():
             print("   =>", "PASS" if ok else "FAIL", flush=True)
             return out
 
+        if only_web:
+            web_cases(case, ui)
+            return finish(rows, cfg)
         case("open Notepad (router)", "open notepad",
              lambda o: wait_for(lambda: front_title().endswith("Notepad")))
         case("type into Notepad", "type hello from updraft into the notepad editor",
@@ -104,11 +136,10 @@ def main():
              lambda o: wait_for(lambda: "Documents" in front_title(), 3))
         case("YouTube search (router)", "search youtube for lofi hip hop",
              lambda o: wait_for(lambda: "youtube" in front_title().lower(), 10))
+        close_tab(before)
+        web_cases(case, ui)
 
         # ---- clean up only what this test opened
-        yt = winapi.top_level(winapi.foreground())
-        if "youtube" in winapi.title(yt).lower() and yt in before:
-            winapi.press("ctrl+w")  # the search opened as a new tab in an existing browser window
         for h in winapi.app_windows():
             if h not in before:
                 if winapi.title(h).endswith("Notepad"):
@@ -116,6 +147,36 @@ def main():
                 else:
                     winapi.close(h)
 
+    return finish(rows, cfg)
+
+
+def web_cases(case, ui):
+    """Real browsing tasks: each opens a tab, is checked, and its tab is closed."""
+    def said():
+        return " ".join(ui.said[-2:])
+
+    n = len(ui.said)
+    case("Google: search, read the answer", "search google for weather in london and tell me the temperature",
+         lambda o: len(ui.said) > n and re.search(r"-?\d+\s*(°|degrees)", said()))
+    close_tab(set())
+    n = len(ui.said)
+    case("Wikipedia: open, find a fact", "go to en.wikipedia.org/wiki/Algeria and tell me the population",
+         lambda o: len(ui.said) > n and re.search(r"\b4\d[.,]\d|\b4\d million|4\d,\d{3},\d{3}", said()))
+    n = len(ui.said)
+    case("summarize the open page", "summarize this page in one sentence",
+         lambda o: len(ui.said) > n and "algeria" in said().lower())
+    close_tab(set())
+    case("YouTube: search and play", "search youtube for lofi hip hop and play the first video",
+         lambda o: wait_for(lambda: "watch" in address(), 6))
+    close_tab(set())
+    n = len(ui.said)
+    case("Marketplace: find, judge listings",
+         "open my fb account in brave and look for a laptop under 50000dzd with good battery life",
+         lambda o: len(ui.said) > n and prices_ok(said(), 50000))
+    close_tab(set())
+
+
+def finish(rows, cfg):
     print("\n%-38s %-5s %8s %8s  %s" % ("case", "ok", "total s", "model s", "path"))
     for name, ok, secs, model, how in rows:
         print("%-38s %-5s %8.1f %8.1f  %s" % (name, "PASS" if ok else "FAIL", secs, model, how))
@@ -130,4 +191,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(only_web="web" in sys.argv[1:]))
